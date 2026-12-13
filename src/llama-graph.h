@@ -387,6 +387,9 @@ struct llm_attn_mask {
 
     // fill every token of a sequence with the mask row of its first token (dspark draft blocks)
     bool block_uniform = false;
+
+    // causal mask follows physical batch order instead of logical RoPE position (WeDLM topological reordering)
+    bool causal_by_order = false;
 };
 
 class llm_graph_input_attn_no_cache : public llm_graph_input_i {

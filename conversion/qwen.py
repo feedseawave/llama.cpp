@@ -290,6 +290,26 @@ class Qwen3Model(Qwen2Model):
         yield from super().modify_tensors(data_torch, name, bid)
 
 
+@ModelBase.register("WeDLMForCausalLM")
+@ModelBase.example("tencent/WeDLM-8B-Instruct")
+class WeDLMModel(Qwen2Model):
+    model_arch = gguf.MODEL_ARCH.WEDLM
+
+    # Official WeDLM fallback mask token ID when config.json leaves mask_token_id as null (wedlm/engine/model_runner.py)
+    DEFAULT_MASK_TOKEN_ID = 151665
+
+    def set_gguf_parameters(self):
+        super().set_gguf_parameters()
+
+        self.gguf_writer.add_causal_attention(True)
+        self.gguf_writer.add_diffusion_shift_logits(False)
+
+        mask_token_id = self.hparams.get("mask_token_id")
+        if mask_token_id is None:
+            mask_token_id = self.DEFAULT_MASK_TOKEN_ID
+        self.gguf_writer.add_mask_token_id(int(mask_token_id))
+
+
 @ModelBase.register("Qwen3MoeForCausalLM")
 @ModelBase.example("Qwen/Qwen3-30B-A3B")
 class Qwen3MoeModel(Qwen2MoeModel):

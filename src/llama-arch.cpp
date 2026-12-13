@@ -145,6 +145,7 @@ static const std::map<llm_arch, const char *> LLM_ARCH_NAMES = {
     { LLM_ARCH_LFM3,             "lfm3"             },
     { LLM_ARCH_ZAYA1,            "zaya1"            },
     { LLM_ARCH_DREAM,            "dream"            },
+    { LLM_ARCH_WEDLM,            "wedlm"            },
     { LLM_ARCH_SMALLTHINKER,     "smallthinker"     },
     { LLM_ARCH_LLADA,            "llada"            },
     { LLM_ARCH_LLADA_MOE,        "llada-moe"        },
@@ -1542,6 +1543,7 @@ bool llm_arch_is_diffusion(const llm_arch & arch) {
         case LLM_ARCH_LLADA:
         case LLM_ARCH_LLADA_MOE:
         case LLM_ARCH_RND1:
+        case LLM_ARCH_WEDLM:
             return true;
         default:
             return false;
@@ -1590,6 +1592,16 @@ bool llm_arch_supports_mixed_batch(const llm_arch & arch) {
             return false;
         default:
             return true;
+    }
+}
+
+// models that allow non-monotonic logical RoPE positions within a single sequence (WeDLM topological reordering)
+bool llm_arch_supports_unordered_pos(const llm_arch & arch) {
+    switch (arch) {
+        case LLM_ARCH_WEDLM:
+            return true;
+        default:
+            return false;
     }
 }
 

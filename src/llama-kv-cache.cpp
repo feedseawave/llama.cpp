@@ -1711,6 +1711,10 @@ struct args_set_input_attn_mask {
 
     // every token of a sequence reuses the mask row of the first one (dspark draft blocks)
     bool block_uniform;
+
+    // causal mask follows physical batch order instead of logical RoPE position (WeDLM topological reordering)
+    bool causal_by_order;
+    const llama_kv_cache::slot_info * sinfo;
 };
 
 template<typename T, bool causal, bool swa, bool is_2d, bool alibi>
@@ -1755,12 +1759,30 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
 
         const int32_t * rows = rows_all ? rows_all + s*n_kv : nullptr;
 
+        // map current-ubatch cells to their physical index in stream s (-1 for committed prefix cells)
+        const bool use_causal_by_order = causal && args.causal_by_order && args.sinfo != nullptr && s < args.sinfo->n_stream();
+        std::vector<int32_t> cell_ord;
+        if constexpr (causal) {
+            if (use_causal_by_order && n_tps > 1) {
+                const uint32_t strm = args.sinfo->strm[s];
+                cell_ord.assign(v_cells.at(strm).size(), -1);
+                const auto & sidxs = args.sinfo->idxs[s];
+                for (uint32_t kk = 0; kk < sidxs.size(); ++kk) {
+                    GGML_ASSERT(sidxs[kk] < cell_ord.size());
+                    cell_ord[sidxs[kk]] = (int32_t) kk;
+                }
+            }
+        }
+
         for (uint32_t ii = 0; ii < n_tps; ++ii) {
             const uint32_t i = s*n_tps + ii;
 
             const llama_seq_id seq_id = ubatch->seq_id[i][0];
 
             const auto & cells = v_cells.at(seq_to_stream[seq_id]);
+            if (!cell_ord.empty()) {
+                GGML_ASSERT(seq_to_stream[seq_id] == (uint32_t) args.sinfo->strm[s]);
+            }
 
             // shared mask rows: every query of the sequence uses the row of its first token
             const uint32_t iq = args.block_uniform ? seq_first[seq_id] : i;
@@ -1833,25 +1855,35 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
                 if (!alibi) {
                     if (!prev) {
                         // record all cells for which: p0 >= seq_pos_min[seq_id] - n_swa - 32
-                        if (p0 + (int32_t) (n_swa + 32) >= seq_pos_min[seq_id]) {
+                        if (p0 + (int32_t) (n_swa + 32) >= seq_pos_min[seq_id] || (!cell_ord.empty() && cell_ord[j] >= 0)) {
                             idxs.push_back(c);
                         }
                     }
                 }
 
                 if (causal) {
-                    // mask future tokens
-                    if (p0 > p1) {
-                        goto skip;
-                    }
-
-                    // M-RoPE causal mask
-                    if (is_2d) {
-                        if (p0 == p1) {
-                            const auto & p0_ext = cells.ext_get(j);
-
-                            if (p0_ext.is_2d_gt(p1_x, p1_y)) {
+                    if (use_causal_by_order) {
+                        if (!cell_ord.empty()) {
+                            const int32_t q_ord = (int32_t) (iq - s*n_tps);
+                            const int32_t k_ord = cell_ord[j];
+                            if (k_ord >= 0 && k_ord > q_ord) {
                                 goto skip;
+                            }
+                        }
+                    } else {
+                        // mask future tokens
+                        if (p0 > p1) {
+                            goto skip;
+                        }
+
+                        // M-RoPE causal mask
+                        if (is_2d) {
+                            if (p0 == p1) {
+                                const auto & p0_ext = cells.ext_get(j);
+
+                                if (p0_ext.is_2d_gt(p1_x, p1_y)) {
+                                    goto skip;
+                                }
                             }
                         }
                     }
@@ -1919,7 +1951,7 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
     }
 }
 
-void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const {
+void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn, const slot_info * sinfo) const {
     // fill the cell rows of each slice
     if (attn_mask.rows && attn_mask.rows->buffer) {
         GGML_ASSERT(ggml_backend_buffer_is_host(attn_mask.rows->buffer));
@@ -1978,6 +2010,8 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
             /*.n_tps            =*/ n_tps,
             /*.rows             =*/ rows,
             /*.block_uniform    =*/ attn_mask.block_uniform,
+            /*.causal_by_order  =*/ attn_mask.causal_by_order,
+            /*.sinfo            =*/ sinfo,
         };
 
         if (dst->type == GGML_TYPE_F16) {
@@ -3273,7 +3307,7 @@ void llama_kv_cache_context::set_input_v_idxs(ggml_tensor * dst, const llama_uba
 }
 
 void llama_kv_cache_context::set_input_attn_mask(const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const {
-    kv->set_input_attn_mask(attn_mask, ubatch, causal_attn);
+    kv->set_input_attn_mask(attn_mask, ubatch, causal_attn, &sinfos[i_cur]);
 }
 
 void llama_kv_cache_context::set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const {

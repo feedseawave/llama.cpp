@@ -57,3 +57,8 @@ llama-diffusion-cli -m llada-8b.gguf -p "write code to train MNIST in pytorch" -
 ```
 llama-diffusion-cli -m RND1-Base-0910.gguf -p "write code to train MNIST in pytorch" -ub 512 --diffusion-algorithm 1 --diffusion-steps 256 --diffusion-visual --temp 0.5 --diffusion-eps 0.001
 ```
+
+#### WeDLM architecture:
+```
+llama-diffusion-cli -m wedlm-8b-instruct.gguf -p "write code to train MNIST in pytorch" -c 4096 -n 512 --diffusion-block-length 16 --temp 0.0 --diffusion-visual
+```

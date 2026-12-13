@@ -355,6 +355,7 @@ TEXT_MODEL_MAP: dict[str, str] = {
     "VllmDecision2Model": "vllm_decision2",
     "VoxtralForConditionalGeneration": "llama",
     "WavTokenizerDec": "wavtokenizer",
+    "WeDLMForCausalLM": "qwen",
     "XLMRobertaForSequenceClassification": "bert",
     "XLMRobertaModel": "bert",
     "XverseForCausalLM": "xverse",

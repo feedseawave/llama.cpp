@@ -16,6 +16,7 @@ enum diffusion_algorithm {
 enum diffusion_transfer_schedule {
     DIFFUSION_TRANSFER_SCHEDULE_TIMESTEP_BASED = 0,  // Dream-style: (1.0 - s/t) * remaining
     DIFFUSION_TRANSFER_SCHEDULE_BLOCK_BASED    = 1,  // LLaDA-style: process in blocks with get_num_transfer_tokens
+    DIFFUSION_TRANSFER_SCHEDULE_STREAMING      = 2,  // WeDLM-style: causal sliding-window parallel decoding with KV cache
 };
 
 typedef bool (*diffusion_step_callback_t)(int32_t             step,
@@ -47,6 +48,10 @@ struct diffusion_params {
     bool    add_gumbel_noise = false;  // Add gumbel noise to the logits if temp > 0.0
 
     int32_t max_length = 0;            // Maximum sequence length
+
+    // Causal streaming diffusion (WeDLM) parameters
+    float   entropy_threshold  = 0.4f;  // Accept all masks with adjusted entropy < threshold (< 0 disables parallel accept)
+    float   pos_penalty_factor = 0.02f; // Distance penalty added to mask entropy from leftmost remaining mask
 };
 
 void diffusion_generate(llama_context *          ctx,

@@ -179,7 +179,7 @@ struct llama_batch_ext {
 // a helper for sanitizing, fulfilling and splitting a batch
 class llama_batch_allocr {
 public:
-    llama_batch_allocr(uint32_t n_pos_per_embd, bool allow_mixed = false);
+    llama_batch_allocr(uint32_t n_pos_per_embd, bool allow_mixed = false, bool allow_unordered_pos = false);
 
     // convert a llama_batch_ext to internal llama_batch and sanitize it
     bool init(
@@ -242,6 +242,7 @@ private:
     const uint32_t n_pos_per_embd;
 
     const bool allow_mixed;
+    const bool allow_unordered_pos;
 
     uint32_t n_embd;
     uint32_t n_embd_state;

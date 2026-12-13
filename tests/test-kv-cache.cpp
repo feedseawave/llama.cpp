@@ -2,6 +2,7 @@
 #include "llama-model.h"
 
 #include <algorithm>
+#include <cmath>
 #include <numeric>
 #include <string>
 #include <vector>
@@ -242,6 +243,108 @@ int main() {
             GGML_ASSERT(kv.seq_pos_min(0) == kv.seq_pos_min(1));
             GGML_ASSERT(kv.seq_pos_max(0) - kv.seq_pos_min(0) + 1 >= (llama_pos) n_swa);
         }
+    }
+
+    // WeDLM physical-order causal masking (causal_by_order) and streaming prefix commit/eviction
+    {
+        std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_WEDLM, llama_model_default_params()));
+        init_model(*model, 1);
+
+        const uint32_t kv_size = 16;
+        llama_kv_cache kv(*model, false, model->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
+                false, false, true, kv_size, 1, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
+
+        auto make_ubatch = [&](const std::vector<llama_pos> & pos,
+                               std::vector<llama_token> & token,
+                               std::vector<int32_t> & n_seq_id,
+                               llama_seq_id & seq_id,
+                               std::vector<llama_seq_id *> & seq_ids) {
+            const uint32_t n = pos.size();
+            token.assign(n, 1);
+            n_seq_id.assign(n, 1);
+            seq_id = 0;
+            seq_ids.assign(n, &seq_id);
+
+            llama_ubatch ub = {};
+            ub.n_tokens     = n;
+            ub.n_seq_tokens = n;
+            ub.n_seqs       = 1;
+            ub.n_seqs_unq   = 1;
+            ub.n_pos        = 1;
+            ub.token        = token.data();
+            ub.pos          = const_cast<llama_pos *>(pos.data());
+            ub.n_seq_id     = n_seq_id.data();
+            ub.seq_id       = seq_ids.data();
+            ub.seq_id_unq   = &seq_id;
+            return ub;
+        };
+
+        // 1. Commit prefix positions [0, 1, 2, 3]
+        {
+            std::vector<llama_pos>      pos = { 0, 1, 2, 3 };
+            std::vector<llama_token>    token;
+            std::vector<int32_t>        n_seq_id;
+            llama_seq_id                seq_id = 0;
+            std::vector<llama_seq_id *> seq_ids;
+
+            llama_ubatch ub    = make_ubatch(pos, token, n_seq_id, seq_id, seq_ids);
+            const auto   sinfo = kv.find_slot(ub, false);
+            GGML_ASSERT(!sinfo.empty());
+            kv.apply_ubatch(sinfo, ub);
+        }
+
+        // 2. Topologically reordered WeDLM window: [T4(pos=4), T6(pos=6), M5(pos=5), M7(pos=7)]
+        std::vector<llama_pos>      win_pos = { 4, 6, 5, 7 };
+        std::vector<llama_token>    win_tok;
+        std::vector<int32_t>        win_nseq;
+        llama_seq_id                win_sid = 0;
+        std::vector<llama_seq_id *> win_sids;
+
+        llama_ubatch win_ub    = make_ubatch(win_pos, win_tok, win_nseq, win_sid, win_sids);
+        const auto   win_sinfo = kv.find_slot(win_ub, false);
+        GGML_ASSERT(!win_sinfo.empty());
+        kv.apply_ubatch(win_sinfo, win_ub);
+
+        const uint32_t n_kv = kv.get_n_kv(win_sinfo);
+        GGML_ASSERT(n_kv >= 8);
+
+        // Verify both F32 and F16 attention masks under causal_by_order = true
+        for (ggml_type mask_type : { GGML_TYPE_F32, GGML_TYPE_F16 }) {
+            ggml_context_ptr gctx(ggml_init({ ggml_tensor_overhead() * 4, nullptr, true }));
+            ggml_tensor * mask = ggml_new_tensor_4d(gctx.get(), mask_type, n_kv, win_ub.n_tokens, 1, 1);
+            ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors_from_buft(gctx.get(), ggml_backend_cpu_buffer_type()));
+            GGML_ASSERT(buf != nullptr);
+
+            llm_attn_mask attn_mask;
+            attn_mask.raw             = mask;
+            attn_mask.n_kv            = n_kv;
+            attn_mask.causal_by_order = true;
+
+            kv.set_input_attn_mask(attn_mask, &win_ub, /*causal_attn=*/true, &win_sinfo);
+
+            auto is_visible = [&](uint32_t q_row, uint32_t k_cell) -> bool {
+                const size_t off = (size_t) q_row * n_kv + k_cell;
+                const float val = (mask_type == GGML_TYPE_F16)
+                    ? ggml_fp16_to_fp32(static_cast<const ggml_fp16_t *>(mask->data)[off])
+                    : static_cast<const float *>(mask->data)[off];
+                return !std::isinf(val) && val == 0.0f;
+            };
+
+            // Cells 0..3: committed prefix; cells 4..7: win_sinfo [T4(pos=4), T6(pos=6), M5(pos=5), M7(pos=7)]
+            for (uint32_t q = 0; q < 4; ++q) {
+                for (uint32_t c = 0; c < 4; ++c) {
+                    GGML_ASSERT(is_visible(q, c));
+                }
+                for (uint32_t k = 0; k < 4; ++k) {
+                    const uint32_t cell = win_sinfo.idxs[0][k];
+                    GGML_ASSERT(is_visible(q, cell) == (k <= q));
+                }
+            }
+        }
+
+        // 3. Commit leading T4 (pos=4) and evict uncommitted window entries (pos >= 5: T6, M5, M7)
+        GGML_ASSERT(kv.seq_rm(0, 5, -1));
+        GGML_ASSERT(kv.seq_pos_min(0) == 0 && kv.seq_pos_max(0) == 4);
     }
 
     llama_backend_free();

@@ -149,6 +149,7 @@ enum llm_arch {
     LLM_ARCH_LFM3,
     LLM_ARCH_ZAYA1,
     LLM_ARCH_DREAM,
+    LLM_ARCH_WEDLM,
     LLM_ARCH_SMALLTHINKER,
     LLM_ARCH_LLADA,
     LLM_ARCH_LLADA_MOE,
@@ -1064,4 +1065,5 @@ bool llm_arch_is_diffusion      (const llm_arch & arch);
 bool llm_arch_supports_sm_tensor(const llm_arch & arch);
 bool llm_arch_supports_rs_rollback(const llm_arch & arch);
 bool llm_arch_supports_mixed_batch(const llm_arch & arch);
+bool llm_arch_supports_unordered_pos(const llm_arch & arch);
 bool llm_arch_mmid_down_bf16(const llm_arch & arch);

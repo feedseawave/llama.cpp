@@ -293,6 +293,42 @@ static void test_init(testing & t) {
         t.assert_true(!ba.init(bb.b, vocab, false));
     });
 
+    t.test("allows_unordered_positions_when_enabled", [&](testing & t) {
+        mock_memory mem;
+        mem.ranges[0] = {0, 9};
+
+        // Topologically reordered WeDLM window: filled positions [10, 12] precede mask positions [11, 13]
+        {
+            batch_builder bb(2, &mem);
+            bb.add(10, {0}, false);
+            bb.add(12, {0}, false);
+            bb.add(11, {0}, true);
+            bb.add(13, {0}, true);
+
+            llama_batch_allocr ba_strict(1, false, false);
+            t.assert_true("strict allocator rejects unordered positions", !ba_strict.init(bb.b, vocab, false));
+
+            llama_batch_allocr ba_unordered(1, false, true);
+            t.assert_true("unordered allocator accepts contiguous permutation", ba_unordered.init(bb.b, vocab, false));
+
+            const llama_ubatch ub = ba_unordered.split_simple(16);
+            t.assert_true("physical token order is preserved",
+                    ub.n_tokens == 4 &&
+                    ub.pos[0] == 10 && ub.pos[1] == 12 && ub.pos[2] == 11 && ub.pos[3] == 13);
+        }
+
+        // Continuity is still enforced when unordered positions are allowed
+        {
+            batch_builder bb(2, &mem);
+            bb.add(10, {0}, false);
+            bb.add(13, {0}, true);
+            bb.add(11, {0}, true); // gap at position 12
+
+            llama_batch_allocr ba_unordered(1, false, true);
+            t.assert_true("unordered allocator still rejects gaps", !ba_unordered.init(bb.b, vocab, false));
+        }
+    });
+
     t.test("allows_equal_positions_in_seq", [&](testing & t) {
         batch_builder bb;
         bb.add(0, {0}, false);

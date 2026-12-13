@@ -174,8 +174,7 @@ int main(int argc, char ** argv) {
 
     bool visual_mode = params.diffusion.visual_mode;
 
-    int32_t                  n_generated = 0;
-    std::vector<llama_token> output_tokens(params.n_ubatch);
+    const bool is_causal_diffusion = llama_get_causal_attn(ctx) && llama_get_memory(ctx) != nullptr;
 
     struct diffusion_params diff_params;
 
@@ -183,26 +182,39 @@ int main(int argc, char ** argv) {
     if (llama_model_meta_val_str(model, "diffusion.shift_logits", shift_logits_str, sizeof(shift_logits_str)) >= 0) {
         diff_params.shift_logits = (strcmp(shift_logits_str, "true") == 0);
     } else {
-        diff_params.shift_logits = true;
+        diff_params.shift_logits = !is_causal_diffusion;
     }
 
-    //Use either eps or block length, but not both
-    GGML_ASSERT((params.diffusion.eps == 0) ^ (params.diffusion.block_length == 0));
+    int32_t max_length = params.n_ubatch;
+    if (is_causal_diffusion) {
+        diff_params.schedule     = DIFFUSION_TRANSFER_SCHEDULE_STREAMING;
+        diff_params.block_length = params.diffusion.block_length > 0 ? params.diffusion.block_length : 16;
 
-    if (params.diffusion.eps) {
-        diff_params.schedule = DIFFUSION_TRANSFER_SCHEDULE_TIMESTEP_BASED;
-        diff_params.eps      = params.diffusion.eps;
-    } else if (params.diffusion.block_length) {
-        diff_params.schedule     = DIFFUSION_TRANSFER_SCHEDULE_BLOCK_BASED;
-        diff_params.block_length = params.diffusion.block_length;
+        const int32_t max_new = params.n_predict > 0 ? params.n_predict : params.n_ubatch;
+        const int32_t n_ctx   = (int32_t) llama_n_ctx(ctx);
+        max_length = n_input + std::min(max_new, n_ctx - n_input);
+    } else {
+        // Use either eps or block length, but not both
+        GGML_ASSERT((params.diffusion.eps == 0) ^ (params.diffusion.block_length == 0));
+
+        if (params.diffusion.eps) {
+            diff_params.schedule = DIFFUSION_TRANSFER_SCHEDULE_TIMESTEP_BASED;
+            diff_params.eps      = params.diffusion.eps;
+        } else if (params.diffusion.block_length) {
+            diff_params.schedule     = DIFFUSION_TRANSFER_SCHEDULE_BLOCK_BASED;
+            diff_params.block_length = params.diffusion.block_length;
+        }
     }
+
+    int32_t                  n_generated = 0;
+    std::vector<llama_token> output_tokens(max_length);
 
     diff_params.mask_token_id    = mask_token_id;
     diff_params.seed             = params.sampling.seed;
     diff_params.temperature      = params.sampling.temp;
     diff_params.steps            = params.diffusion.steps;
     diff_params.algorithm        = static_cast<diffusion_algorithm>(params.diffusion.algorithm);
-    diff_params.max_length       = params.n_ubatch;
+    diff_params.max_length       = max_length;
     diff_params.top_p            = params.sampling.top_p;
     diff_params.top_k            = params.sampling.top_k;
     diff_params.visual_mode      = params.diffusion.visual_mode;
@@ -222,11 +234,12 @@ int main(int argc, char ** argv) {
     const char * sched_names[] = {
         "DIFFUSION_TRANSFER_SCHEDULE_TIMESTEP_BASED",
         "DIFFUSION_TRANSFER_SCHEDULE_BLOCK_BASED",
+        "DIFFUSION_TRANSFER_SCHEDULE_STREAMING",
     };
     const char * alg_name =
         (diff_params.algorithm >= 0 && diff_params.algorithm <= 4) ? alg_names[diff_params.algorithm] : "UNKNOWN";
     const char * sched_name =
-        (diff_params.schedule >= 0 && diff_params.schedule <= 1) ? sched_names[diff_params.schedule] : "UNKNOWN";
+        (diff_params.schedule >= 0 && diff_params.schedule <= 2) ? sched_names[diff_params.schedule] : "UNKNOWN";
 
     LOG_INF("diffusion_params: - %-25s llama_token      = %d\n", "mask_token_id", mask_token_id);
     LOG_INF("diffusion_params: - %-25s u32              = %d\n", "steps", diff_params.steps);
@@ -242,15 +255,21 @@ int main(int argc, char ** argv) {
         LOG_INF("diffusion_params: - %-25s u32              = %d\n", "block_length", diff_params.block_length);
         LOG_INF("diffusion_params: - %-25s f32              = %.3f\n", "cfg_scale", diff_params.cfg_scale);
     }
+    if (diff_params.schedule == DIFFUSION_TRANSFER_SCHEDULE_STREAMING) {
+        LOG_INF("diffusion_params: - %-25s u32              = %d\n", "block_length", diff_params.block_length);
+        LOG_INF("diffusion_params: - %-25s f32              = %.3f\n", "entropy_threshold", diff_params.entropy_threshold);
+        LOG_INF("diffusion_params: - %-25s f32              = %.3f\n", "pos_penalty_factor", diff_params.pos_penalty_factor);
+    }
 
     diffusion_generate(ctx, input_tokens.data(), output_tokens.data(), n_input, diff_params, n_generated);
 
-    if (n_generated > 0) {
+    if (n_generated >= n_input) {
         if (visual_mode) {
             //clear screen and move cursor to top-left
             LOG_INF("\033[2J\033[H");
         }
 
+        output_tokens.resize(n_generated);
         output_tokens.erase(output_tokens.begin(), output_tokens.begin() + n_input);
         std::string output_data = common_detokenize(vocab, output_tokens, false);
         LOG_INF("\n%s\n", output_data.c_str());
