@@ -435,6 +435,8 @@ extern "C" {
 
         GGML_OP_SIGMOID_BACK,
 
+        GGML_OP_SOFT_MAX_ENTROPY,
+
         GGML_OP_COUNT,
     };
 
@@ -1625,6 +1627,13 @@ extern "C" {
             float                 max);
 
     GGML_API struct ggml_tensor * ggml_soft_max(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a);
+
+    // Shannon entropy of softmax(a) along dimension 0 (in nats):
+    // a:   [ne0, ne1, ne2, ne3], F32 (contiguous rows)
+    // res: [1,   ne1, ne2, ne3], F32
+    GGML_API struct ggml_tensor * ggml_soft_max_entropy(
             struct ggml_context * ctx,
             struct ggml_tensor  * a);
 

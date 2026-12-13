@@ -1643,6 +1643,57 @@ void ggml_compute_forward_argmax(
     }
 }
 
+// ggml_compute_forward_soft_max_entropy
+
+void ggml_compute_forward_soft_max_entropy(const ggml_compute_params * params, ggml_tensor * dst) {
+    const ggml_tensor * src0 = dst->src[0];
+
+    GGML_ASSERT(src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous_rows(src0) && ggml_is_contiguous(dst));
+
+    const int64_t ne00  = src0->ne[0];
+    const int64_t ne01  = src0->ne[1];
+    const int64_t ne02  = src0->ne[2];
+    const int64_t nrows = ne01 * ne02 * src0->ne[3];
+
+    float * dst_data = (float *) dst->data;
+
+    for (int64_t row = params->ith; row < nrows; row += params->nth) {
+        const int64_t i3  = row / (ne01 * ne02);
+        const int64_t rem = row - i3 * (ne01 * ne02);
+        const int64_t i2  = rem / ne01;
+        const int64_t i1  = rem - i2 * ne01;
+
+        const float * x = (const float *) ((const char *) src0->data + i1*src0->nb[1] + i2*src0->nb[2] + i3*src0->nb[3]);
+
+        float max_val = -INFINITY;
+        for (int64_t i0 = 0; i0 < ne00; i0++) {
+            if (x[i0] > max_val) {
+                max_val = x[i0];
+            }
+        }
+        if (!std::isfinite(max_val)) {
+            dst_data[row] = 0.0f;
+            continue;
+        }
+
+        double sum_exp   = 0.0;
+        double sum_w_log = 0.0;
+        for (int64_t i0 = 0; i0 < ne00; i0++) {
+            if (x[i0] > -INFINITY) {
+                const double d = (double) x[i0] - (double) max_val;
+                if (d > -40.0) {
+                    const double e = std::exp(d);
+                    sum_exp   += e;
+                    sum_w_log += e * d;
+                }
+            }
+        }
+
+        dst_data[row] = (float) (sum_exp > 0.0 ? std::max(0.0, std::log(sum_exp) - sum_w_log / sum_exp) : 0.0);
+    }
+}
+
 // ggml_compute_forward_count_equal
 
 static void ggml_compute_forward_count_equal_i32(

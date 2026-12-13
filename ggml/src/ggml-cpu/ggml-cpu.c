@@ -1976,6 +1976,10 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             {
                 ggml_compute_forward_argmax(params, tensor);
             } break;
+        case GGML_OP_SOFT_MAX_ENTROPY:
+            {
+                ggml_compute_forward_soft_max_entropy(params, tensor);
+            } break;
         case GGML_OP_COUNT_EQUAL:
             {
                 ggml_compute_forward_count_equal(params, tensor);
@@ -2438,6 +2442,11 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_ARGMAX:
             {
                 n_tasks = 1;
+            } break;
+        case GGML_OP_SOFT_MAX_ENTROPY:
+            {
+                const int64_t nr = ggml_nrows(node->src[0]);
+                n_tasks = nr > n_threads ? n_threads : (int) MAX(1, nr);
             } break;
         case GGML_OP_COUNT_EQUAL:
         case GGML_OP_SOLVE_TRI:

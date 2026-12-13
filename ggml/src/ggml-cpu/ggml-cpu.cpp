@@ -540,6 +540,8 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
         case GGML_OP_ADD_REL_POS:
             // the kernels take an F32 src0 only
             return src0->type == GGML_TYPE_F32;
+        case GGML_OP_SOFT_MAX_ENTROPY:
+            return src0->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 && ggml_is_contiguous_rows(src0) && ggml_is_contiguous(op);
         case GGML_OP_ADD_ID:
             return src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32;
         case GGML_OP_SET:

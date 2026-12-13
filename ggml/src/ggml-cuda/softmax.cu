@@ -9,6 +9,7 @@
 #include <cooperative_groups/reduce.h>
 #endif // GGML_USE_HIP
 
+#include <algorithm>
 #include <cstdint>
 #include <utility>
 
@@ -622,4 +623,167 @@ void ggml_cuda_op_soft_max_back(ggml_backend_cuda_context & ctx, ggml_tensor * d
     GGML_ASSERT(max_bias == 0.0f);
 
     soft_max_back_f32_cuda(src0_d, src1_d, dst_d, ncols, nrows, scale, stream);
+}
+
+struct soft_max_entropy_state {
+    float m;
+    float z;
+    float s;
+};
+
+static __device__ __forceinline__ soft_max_entropy_state soft_max_entropy_merge(
+        soft_max_entropy_state a, soft_max_entropy_state b) {
+    if (b.m > a.m) {
+        const soft_max_entropy_state t = a;
+        a = b;
+        b = t;
+    }
+    if (b.m <= -INFINITY) {
+        return a;
+    }
+    const float d = b.m - a.m;
+    if (d > -40.0f) {
+        const float e = expf(d);
+        a.z += e * b.z;
+        a.s += e * (b.s + b.z * d);
+    }
+    return a;
+}
+
+static __device__ __forceinline__ soft_max_entropy_state soft_max_entropy_warp_reduce(soft_max_entropy_state st) {
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+#pragma unroll
+    for (int off = warp_size / 2; off > 0; off >>= 1) {
+        st = soft_max_entropy_merge(st, {
+            ggml_cuda_shfl_xor(st.m, off, warp_size),
+            ggml_cuda_shfl_xor(st.z, off, warp_size),
+            ggml_cuda_shfl_xor(st.s, off, warp_size),
+        });
+    }
+    return st;
+}
+
+static __device__ __forceinline__ soft_max_entropy_state soft_max_entropy_block_reduce(soft_max_entropy_state st) {
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    st = soft_max_entropy_warp_reduce(st);
+
+    const int n_warps = blockDim.x / warp_size;
+    if (n_warps > 1) {
+        __shared__ soft_max_entropy_state smem[1024 / warp_size];
+        const int lane = threadIdx.x % warp_size;
+        const int wid  = threadIdx.x / warp_size;
+        if (lane == 0) {
+            smem[wid] = st;
+        }
+        __syncthreads();
+        if (wid == 0) {
+            const soft_max_entropy_state init = lane < n_warps ? smem[lane] : soft_max_entropy_state { -INFINITY, 0.0f, 0.0f };
+            st = soft_max_entropy_warp_reduce(init);
+        }
+    }
+    return st;
+}
+
+static __global__ void soft_max_entropy_f32(
+        const char * __restrict__ src0,
+        float * __restrict__ dst,
+        soft_max_entropy_state * __restrict__ tmp,
+        const int64_t ncols,
+        const int64_t ne01,
+        const int64_t ne02,
+        const size_t  nb01,
+        const size_t  nb02,
+        const size_t  nb03) {
+    const int64_t row      = blockIdx.x;
+    const int64_t split    = blockIdx.y;
+    const int64_t n_splits = gridDim.y;
+
+    const int64_t i3  = row / (ne01 * ne02);
+    const int64_t rem = row - i3 * (ne01 * ne02);
+    const int64_t i2  = rem / ne01;
+    const int64_t i1  = rem - i2 * ne01;
+
+    const float * row_x = (const float *) (src0 + i1*nb01 + i2*nb02 + i3*nb03);
+
+    soft_max_entropy_state st = { -INFINITY, 0.0f, 0.0f };
+
+    const bool    vec4  = (((uintptr_t) row_x) & 15) == 0 && (ncols & 3) == 0;
+    const int64_t n     = vec4 ? (ncols >> 2) : ncols;
+    const int64_t chunk = (n + n_splits - 1) / n_splits;
+    const int64_t c0    = split * chunk;
+    const int64_t c1    = c0 + chunk < n ? c0 + chunk : n;
+
+    if (vec4) {
+        const float4 * row_x4 = (const float4 *) row_x;
+        for (int64_t col = c0 + threadIdx.x; col < c1; col += blockDim.x) {
+            const float4 v = row_x4[col];
+            st = soft_max_entropy_merge(st, { v.x, 1.0f, 0.0f });
+            st = soft_max_entropy_merge(st, { v.y, 1.0f, 0.0f });
+            st = soft_max_entropy_merge(st, { v.z, 1.0f, 0.0f });
+            st = soft_max_entropy_merge(st, { v.w, 1.0f, 0.0f });
+        }
+    } else {
+        for (int64_t col = c0 + threadIdx.x; col < c1; col += blockDim.x) {
+            st = soft_max_entropy_merge(st, { row_x[col], 1.0f, 0.0f });
+        }
+    }
+
+    st = soft_max_entropy_block_reduce(st);
+    if (threadIdx.x == 0) {
+        if (tmp) {
+            tmp[row * n_splits + split] = st;
+        } else {
+            dst[row] = st.z > 0.0f ? fmaxf(0.0f, logf(st.z) - st.s / st.z) : 0.0f;
+        }
+    }
+}
+
+static __global__ void soft_max_entropy_reduce_splits_f32(
+        const soft_max_entropy_state * __restrict__ tmp,
+        float * __restrict__ dst,
+        const int64_t n_splits) {
+    soft_max_entropy_state st = { -INFINITY, 0.0f, 0.0f };
+    for (int64_t i = threadIdx.x; i < n_splits; i += blockDim.x) {
+        st = soft_max_entropy_merge(st, tmp[(int64_t) blockIdx.x * n_splits + i]);
+    }
+    st = soft_max_entropy_block_reduce(st);
+    if (threadIdx.x == 0) {
+        dst[blockIdx.x] = st.z > 0.0f ? fmaxf(0.0f, logf(st.z) - st.s / st.z) : 0.0f;
+    }
+}
+
+void ggml_cuda_op_soft_max_entropy(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * src0 = dst->src[0];
+
+    GGML_ASSERT(src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous_rows(src0) && ggml_is_contiguous(dst));
+
+    const int64_t ncols = src0->ne[0];
+    const int64_t nrows = ggml_nrows(src0);
+    const int     nsm   = ggml_cuda_info().devices[ggml_cuda_get_device()].nsm;
+
+    // Split wide low-row-count inputs (e.g. temp_ext decode logits) across SMs for full bandwidth utilization
+    const int64_t n_splits = (ncols >= 8192 && nrows <= nsm / 2)
+        ? std::min<int64_t>(std::min<int64_t>((int64_t) nsm / nrows, ncols / 2048), 64)
+        : 1;
+    const int64_t chunk_elems = (ncols + n_splits - 1) / n_splits;
+    const int64_t max_threads = n_splits > 1 ? (chunk_elems > 16384 ? 512 : 256) : 1024;
+    // Keep blockDim.x a multiple of 64 for both 32-lane CUDA/RDNA and 64-lane CDNA wavefronts
+    const int64_t num_threads = std::min<int64_t>(max_threads, std::max<int64_t>(64, ((chunk_elems + 63) / 64) * 64));
+
+    ggml_cuda_pool_alloc<soft_max_entropy_state> tmp(ctx.pool());
+    if (n_splits > 1) {
+        tmp.alloc((size_t) nrows * n_splits);
+    }
+
+    soft_max_entropy_f32<<<dim3(nrows, n_splits, 1), dim3(num_threads, 1, 1), 0, ctx.stream()>>>(
+        (const char *) src0->data,
+        n_splits > 1 ? nullptr : (float *) dst->data,
+        tmp.ptr,
+        ncols, src0->ne[1], src0->ne[2], src0->nb[1], src0->nb[2], src0->nb[3]);
+
+    if (n_splits > 1) {
+        soft_max_entropy_reduce_splits_f32<<<dim3(nrows, 1, 1), dim3(64, 1, 1), 0, ctx.stream()>>>(
+            tmp.ptr, (float *) dst->data, n_splits);
+    }
 }

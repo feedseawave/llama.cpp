@@ -3264,6 +3264,76 @@ struct test_argmax : public test_case {
     }
 };
 
+// GGML_OP_SOFT_MAX_ENTROPY
+struct test_soft_max_entropy : public test_case {
+    const ggml_type type;
+    const std::array<int64_t, 4> ne;
+    const int  mode; // 0 = uniform random, 1 = half -INFINITY, 2 = all -INFINITY, 3 = extreme spike
+    const bool view;
+
+    std::string vars() override { return VARS_TO_STR4(type, ne, mode, view); }
+    test_soft_max_entropy(ggml_type type = GGML_TYPE_F32, std::array<int64_t, 4> ne = {1024, 16, 1, 1}, int mode = 0, bool view = false)
+        : type(type), ne(ne), mode(mode), view(view) {}
+
+    bool run_whole_graph() override { return mode != 0 || view; }
+    double max_nmse_err() override { return 1e-5; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = nullptr;
+        if (view) {
+            std::array<int64_t, 4> ne_pad = ne;
+            ne_pad[0] += 7;
+            ggml_tensor * base = ggml_new_tensor(ctx, type, 4, ne_pad.data());
+            ggml_set_name(base, "base");
+            a = ggml_view_4d(ctx, base, ne[0], ne[1], ne[2], ne[3], base->nb[1], base->nb[2], base->nb[3], 3 * base->nb[0]);
+        } else {
+            a = ggml_new_tensor(ctx, type, 4, ne.data());
+        }
+        ggml_set_name(a, "a");
+        ggml_tensor * out = ggml_soft_max_entropy(ctx, a);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_case::initialize_tensors(ctx);
+        if (mode == 0) {
+            return;
+        }
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->view_src != NULL || (strcmp(t->name, "a") != 0 && strcmp(t->name, "base") != 0)) {
+                continue;
+            }
+            std::vector<float> data(ggml_nelements(t));
+            const int64_t ne0   = t->ne[0];
+            const int64_t nrows = ggml_nrows(t);
+            for (int64_t r = 0; r < nrows; r++) {
+                for (int64_t c = 0; c < ne0; c++) {
+                    if (mode == 1) {
+                        data[r * ne0 + c] = (c & 1) ? -INFINITY : (float) (c % 7) - 3.0f;
+                    } else if (mode == 2) {
+                        data[r * ne0 + c] = -INFINITY;
+                    } else {
+                        data[r * ne0 + c] = (c == r % ne0) ? 80.0f : -80.0f;
+                    }
+                }
+            }
+            ggml_backend_tensor_set(t, data.data(), 0, data.size() * sizeof(float));
+        }
+    }
+
+    double err(const float * a, const float * b, size_t n) override {
+        double max_abs = 0.0;
+        for (size_t i = 0; i < n; i++) {
+            if (!std::isfinite(a[i]) || !std::isfinite(b[i])) {
+                return INFINITY;
+            }
+            max_abs = std::max(max_abs, (double) std::fabs(a[i] - b[i]));
+        }
+        return max_abs;
+    }
+};
+
 // GGML_OP_COUNT_EQUAL
 struct test_count_equal : public test_case {
     const ggml_type type;
@@ -13828,6 +13898,18 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {512,   4, 1, 1}, true));
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {5438,  3, 1, 1}, true));
 
+    test_cases.emplace_back(new test_soft_max_entropy(GGML_TYPE_F32, {1,      1, 1, 1}, 0, false));
+    test_cases.emplace_back(new test_soft_max_entropy(GGML_TYPE_F32, {7,      3, 1, 1}, 0, false));
+    test_cases.emplace_back(new test_soft_max_entropy(GGML_TYPE_F32, {1023,   5, 1, 1}, 0, false));
+    test_cases.emplace_back(new test_soft_max_entropy(GGML_TYPE_F32, {5438,   3, 2, 2}, 0, false));
+    test_cases.emplace_back(new test_soft_max_entropy(GGML_TYPE_F32, {16385,  1, 1, 1}, 0, false));
+    test_cases.emplace_back(new test_soft_max_entropy(GGML_TYPE_F32, {151936, 1, 1, 1}, 0, false));
+    test_cases.emplace_back(new test_soft_max_entropy(GGML_TYPE_F32, {151936, 4, 1, 1}, 0, false));
+    test_cases.emplace_back(new test_soft_max_entropy(GGML_TYPE_F32, {1024,   4, 1, 1}, 1, false));
+    test_cases.emplace_back(new test_soft_max_entropy(GGML_TYPE_F32, {512,    4, 1, 1}, 2, false));
+    test_cases.emplace_back(new test_soft_max_entropy(GGML_TYPE_F32, {1024,   4, 1, 1}, 3, false));
+    test_cases.emplace_back(new test_soft_max_entropy(GGML_TYPE_F32, {16384,  2, 2, 1}, 0, true));
+
     for (int ne3 : {1, 3}) { // CUDA backward pass only supports ne3 == 1
         test_cases.emplace_back(new test_repeat(GGML_TYPE_F32, {10, 5, 4, ne3}, {1, 1, 1, 1}));
         test_cases.emplace_back(new test_repeat(GGML_TYPE_F32, {10, 5, 4, ne3}, {2, 1, 1, 1}));
@@ -17176,6 +17258,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {32, 10, 1, 1}));
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {1024, 10, 1, 1}));
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {32000, 512, 1, 1}));
+
+    test_cases.emplace_back(new test_soft_max_entropy(GGML_TYPE_F32, {151936,   1, 1, 1}));
+    test_cases.emplace_back(new test_soft_max_entropy(GGML_TYPE_F32, {151936,  16, 1, 1}));
+    test_cases.emplace_back(new test_soft_max_entropy(GGML_TYPE_F32, {32000,  512, 1, 1}));
 
     test_cases.emplace_back(new test_pad_reflect_1d(GGML_TYPE_F32, {512, 34, 2, 1}));
     test_cases.emplace_back(new test_pad_reflect_1d(GGML_TYPE_F32, {3000, 80, 1, 1}));

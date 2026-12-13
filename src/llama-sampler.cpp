@@ -2130,6 +2130,7 @@ struct llama_sampler_temp_ext : public llama_sampler_backend {
     const float temp;
     const float delta;
     const float exponent;
+    bool        use_fused_entropy = false;
 };
 
 static const char * llama_sampler_temp_ext_name(const struct llama_sampler * smpl) {
@@ -2224,6 +2225,14 @@ static bool llama_sampler_temp_ext_backend_init(
     auto * sctx = (llama_sampler_temp_ext *) smpl->ctx;
     GGML_UNUSED(n_outputs_max_per_seq);
 
+    auto * device = ggml_backend_buft_get_device(buft);
+    if (!device) {
+        sctx->use_fused_entropy = true;
+    } else if (ggml_context_ptr ctx { ggml_init({ 4 * ggml_tensor_overhead(), nullptr, true }) }) {
+        sctx->use_fused_entropy = ggml_backend_dev_supports_op(
+            device, ggml_soft_max_entropy(ctx.get(), ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, 16)));
+    }
+
     const bool res = llama_sampler_backend_support(smpl, buft);
 
     sctx->init(res);
@@ -2251,26 +2260,22 @@ static void llama_sampler_temp_ext_backend_apply(
     const float max_temp    = sctx->temp + sctx->delta;
     const float max_entropy = logf(logits->ne[0]);
 
-    // Calculate the probabilities.
-    struct ggml_tensor * probs = ggml_soft_max(ctx, logits);
-    ggml_set_name(probs, "temp_ext_softmax_probs");
+    struct ggml_tensor * entropy = nullptr;
+    if (sctx->use_fused_entropy) {
+        entropy = ggml_soft_max_entropy(ctx, logits);
+    } else {
+        struct ggml_tensor * probs         = ggml_soft_max(ctx, logits);
+        struct ggml_tensor * probs_clamped = ggml_clamp(ctx, probs, 1e-10f, 1.0f);
+        struct ggml_tensor * log_probs     = ggml_log(ctx, probs_clamped);
+        struct ggml_tensor * p_log_p       = ggml_mul(ctx, probs_clamped, log_probs);
+        struct ggml_tensor * sum_p_log_p   = ggml_sum(ctx, p_log_p);
+        entropy                            = ggml_scale(ctx, sum_p_log_p, -1.0f);
+    }
+    ggml_set_name(entropy, "temp_ext_entropy");
 
-    // Clamp probabilities to avoid log(0) which would give -inf
-    struct ggml_tensor * probs_clamped = ggml_clamp(ctx, probs, 1e-10f, 1.0f);
-    ggml_set_name(probs_clamped, "temp_ext_probs_clamped");
-
-    // Calculate the entropy, entropy = -Σ(p * log(p)).
-    struct ggml_tensor * log_probs   = ggml_log(ctx, probs_clamped);
-    struct ggml_tensor * p_log_p     = ggml_mul(ctx, probs_clamped, log_probs);
-    struct ggml_tensor * sum_p_log_p = ggml_sum(ctx, p_log_p);
-    struct ggml_tensor * entropy     = ggml_scale(ctx, sum_p_log_p, -1.0f);
-    ggml_set_name(log_probs,   "temp_ext_log_probs");
-    ggml_set_name(p_log_p,     "temp_ext_p_log_p");
-    ggml_set_name(sum_p_log_p, "temp_ext_sum_p_log_p");
-    ggml_set_name(entropy,     "temp_ext_entropy");
-
-    // Normalize the entropy, norm_entropy = entropy / max_entropy
+    // Normalize entropy and clamp away from 0 to avoid 0 * -inf when exponent == 0
     struct ggml_tensor * norm_entropy = ggml_scale(ctx, entropy, 1.0f / max_entropy);
+    norm_entropy = ggml_clamp(ctx, norm_entropy, 1e-10f, 1.0f);
     ggml_set_name(norm_entropy, "temp_ext_norm_entropy");
 
     // Calculate the dynamic temperature:

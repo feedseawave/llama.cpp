@@ -335,9 +335,78 @@ static void test_perf() {
     BENCH(llama_sampler_init_xtc    (1.0f, 0.1f, 1, 1),       data, 32);
 }
 
+static void test_temp_ext_backend_equivalence() {
+    ggml_backend_t cpu = ggml_backend_cpu_init();
+    GGML_ASSERT(cpu != nullptr);
+
+    // Compare fused GGML_OP_SOFT_MAX_ENTROPY backend graph against CPU temp-ext (normal, uniform, spike+exp=0, masked -inf)
+    struct temp_ext_case {
+        std::vector<float> logits;
+        float temp;
+        float delta;
+        float exponent;
+    };
+    const std::vector<temp_ext_case> cases = {
+        { { 2.5f, 1.0f, -0.5f, -2.0f, 0.3f, 1.7f, -1.2f, 0.8f }, 0.8f, 0.5f, 1.5f },
+        { { 1.0f, 1.0f,  1.0f,  1.0f },                          0.8f, 0.5f, 1.0f },
+        { { 80.0f, -80.0f, -80.0f, -80.0f },                     0.8f, 0.5f, 0.0f },
+        { { 2.5f, 1.0f, -INFINITY, -INFINITY },                  0.8f, 0.5f, 1.0f },
+    };
+
+    for (const auto & tc : cases) {
+        std::vector<llama_token_data> cur(tc.logits.size());
+        for (size_t i = 0; i < tc.logits.size(); ++i) {
+            cur[i] = { (llama_token) i, tc.logits[i], 0.0f };
+        }
+        llama_token_data_array cur_p = { cur.data(), cur.size(), -1, false };
+        llama_sampler * smpl = llama_sampler_init_temp_ext(tc.temp, tc.delta, tc.exponent);
+        llama_sampler_apply(smpl, &cur_p);
+        GGML_ASSERT(smpl->iface->backend_init(smpl, ggml_backend_cpu_buffer_type(), 1));
+
+        ggml_context * ctx      = ggml_init({ 64 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true });
+        ggml_cgraph  * gf       = ggml_new_graph(ctx);
+        ggml_tensor  * t_logits = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, (int64_t) tc.logits.size());
+        llama_sampler_data data = { t_logits, nullptr, nullptr, nullptr };
+        smpl->iface->backend_apply(smpl, ctx, gf, &data);
+        ggml_build_forward_expand(gf, data.logits);
+
+        bool found_fused = false;
+        for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
+            if (ggml_graph_node(gf, i)->op == GGML_OP_SOFT_MAX_ENTROPY) {
+                found_fused = true;
+                break;
+            }
+        }
+        GGML_ASSERT(found_fused);
+
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, cpu);
+        ggml_backend_tensor_set(t_logits, tc.logits.data(), 0, tc.logits.size() * sizeof(float));
+        GGML_ASSERT(ggml_backend_graph_compute(cpu, gf) == GGML_STATUS_SUCCESS);
+
+        std::vector<float> out(tc.logits.size());
+        ggml_backend_tensor_get(data.logits, out.data(), 0, out.size() * sizeof(float));
+        for (size_t i = 0; i < cur_p.size; ++i) {
+            const float ref = cur_p.data[i].logit;
+            const float got = out[cur_p.data[i].id];
+            if (std::isinf(ref) && ref < 0.0f) {
+                GGML_ASSERT(std::isinf(got) && got < 0.0f);
+            } else {
+                GGML_ASSERT(std::isfinite(got) && fabsf(got - ref) < 1e-4f);
+            }
+        }
+
+        ggml_backend_buffer_free(buf);
+        ggml_free(ctx);
+        llama_sampler_free(smpl);
+    }
+
+    ggml_backend_free(cpu);
+}
+
 int main(void) {
     ggml_time_init();
 
+    test_temp_ext_backend_equivalence();
     test_dist_singleton_rng();
 
     test_temp({0.1f, 0.2f, 0.3f, 0.4f}, {0.1f, 0.2f, 0.3f, 0.4f}, 1.0f);

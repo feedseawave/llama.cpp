@@ -2846,6 +2846,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
         case GGML_OP_SOFT_MAX_BACK:
             ggml_cuda_op_soft_max_back(ctx, dst);
             break;
+        case GGML_OP_SOFT_MAX_ENTROPY:
+            ggml_cuda_op_soft_max_entropy(ctx, dst);
+            break;
         case GGML_OP_ROPE:
             ggml_cuda_op_rope(ctx, dst);
             break;
@@ -4598,6 +4601,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             memcpy(&max_bias, (const float *) op->op_params + 1, sizeof(float));
             return max_bias == 0.0f && op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32;
         }
+        case GGML_OP_SOFT_MAX_ENTROPY:
+            return op->src[0]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
+                   ggml_is_contiguous_rows(op->src[0]) && ggml_is_contiguous(op);
         case GGML_OP_ROLL:
             if(op->src[0]->type == GGML_TYPE_F32) {
                 return true;
